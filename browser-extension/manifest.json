@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "读书笔记网页剪藏",
+  "version": "1.0.0",
+  "description": "将选中文字或网页正文发送到本地读书笔记收件箱",
+  "permissions": ["activeTab", "scripting", "contextMenus", "storage"],
+  "host_permissions": ["http://127.0.0.1:27123/*"],
+  "action": {
+    "default_title": "剪藏到读书笔记",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}
