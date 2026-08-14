@@ -7,13 +7,14 @@ import shutil
 import tempfile
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 
 import yaml
 
 from reading_notes.database import Database
+from reading_notes.models import TaskCompletion, TaskItem
 from reading_notes.note_service import NoteService, now_iso
 from reading_notes.text_utils import content_hash, normalize_text
 
@@ -32,6 +33,8 @@ class PackagePreview:
     book_count: int
     excerpt_count: int
     topic_count: int
+    task_count: int
+    task_completion_count: int
     file_count: int
     total_size: int
     created_at: str
@@ -56,6 +59,8 @@ class ImportResult:
     updated_excerpts: int = 0
     skipped_excerpts: int = 0
     conflict_copies: int = 0
+    imported_tasks: int = 0
+    imported_task_completions: int = 0
 
 
 class PackageValidationError(ValueError):
@@ -122,6 +127,13 @@ class ReaderPackService:
                 self._add_library_file(files, topic_path)
                 topic_count += 1
 
+        tasks = self.database.list_tasks() if scope == "library" else []
+        task_completions = (
+            self.database.list_task_completions(limit=1_000_000)
+            if scope == "library"
+            else []
+        )
+
         file_entries: dict[str, dict[str, object]] = {}
         for archive_name, source in sorted(files.items()):
             file_entries[archive_name] = {
@@ -137,6 +149,8 @@ class ReaderPackService:
             "books": book_entries,
             "excerpt_count": excerpt_count,
             "topic_count": topic_count,
+            "tasks": [asdict(item) for item in tasks],
+            "task_completions": [asdict(item) for item in task_completions],
             "files": file_entries,
         }
 
@@ -194,6 +208,10 @@ class ReaderPackService:
                             directory
                         ):
                             errors.append(f"书籍目录路径不安全：{directory}")
+                if not isinstance(manifest.get("tasks", []), list):
+                    errors.append("任务清单格式不正确")
+                if not isinstance(manifest.get("task_completions", []), list):
+                    errors.append("任务完成记录格式不正确")
                 for name, expected in entries.items():
                     if not isinstance(name, str) or not _is_safe_archive_name(name):
                         errors.append(f"文件清单路径不安全：{name}")
@@ -213,12 +231,18 @@ class ReaderPackService:
             errors.append(str(exc))
 
         books = manifest.get("books", [])
+        tasks = manifest.get("tasks", [])
+        task_completions = manifest.get("task_completions", [])
         return PackagePreview(
             path=path,
             scope=str(manifest.get("scope", "unknown")),
             book_count=len(books) if isinstance(books, list) else 0,
             excerpt_count=int(manifest.get("excerpt_count", 0)),
             topic_count=int(manifest.get("topic_count", 0)),
+            task_count=len(tasks) if isinstance(tasks, list) else 0,
+            task_completion_count=(
+                len(task_completions) if isinstance(task_completions, list) else 0
+            ),
             file_count=file_count,
             total_size=total_size,
             created_at=str(manifest.get("created_at", "")),
@@ -250,6 +274,7 @@ class ReaderPackService:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(archive.read(info.filename))
                 manifest = json.loads(archive.read(MANIFEST_NAME).decode("utf-8"))
+            self._import_tasks(manifest, policy, result)
             for entry in manifest.get("books", []):
                 self._import_book(staging, entry, policy, result)
             self._import_topics(staging)
@@ -414,6 +439,59 @@ class ReaderPackService:
                 )
             if not target.exists():
                 shutil.copy2(source, target)
+
+    def _import_tasks(
+        self,
+        manifest: dict[str, object],
+        policy: str,
+        result: ImportResult,
+    ) -> None:
+        if "tasks" not in manifest:
+            return
+        raw_tasks = manifest.get("tasks")
+        raw_completions = manifest.get("task_completions", [])
+        if not isinstance(raw_tasks, list) or not isinstance(raw_completions, list):
+            raise PackageValidationError("任务数据格式不正确")
+        task_fields = {item.name for item in fields(TaskItem)}
+        completion_fields = {item.name for item in fields(TaskCompletion)}
+        try:
+            tasks = [
+                TaskItem(**{key: value for key, value in raw.items() if key in task_fields})
+                for raw in raw_tasks
+                if isinstance(raw, dict)
+            ]
+            completions = [
+                TaskCompletion(
+                    **{key: value for key, value in raw.items() if key in completion_fields}
+                )
+                for raw in raw_completions
+                if isinstance(raw, dict)
+            ]
+        except TypeError as exc:
+            raise PackageValidationError("任务数据字段不完整") from exc
+        if len(tasks) != len(raw_tasks) or len(completions) != len(raw_completions):
+            raise PackageValidationError("任务数据条目无效")
+        imported_ids: set[str] = set()
+        for task in tasks:
+            existing = self.database.get_task(task.id)
+            should_import = (
+                existing is None
+                or (policy != "skip" and _timestamp_newer(task.updated_at, existing.updated_at))
+            )
+            if should_import:
+                self.database.upsert_task(task)
+                imported_ids.add(task.id)
+        existing_completion_ids = {
+            item.id for item in self.database.list_task_completions(limit=1_000_000)
+        }
+        for completion in completions:
+            if (
+                completion.id not in existing_completion_ids
+                and self.database.get_task(completion.task_id)
+            ):
+                self.database.insert_task_completion(completion)
+                result.imported_task_completions += 1
+        result.imported_tasks += len(imported_ids)
 
     def _ensure_library_id(self) -> str:
         path = self.library_dir / ".reader" / "library.json"

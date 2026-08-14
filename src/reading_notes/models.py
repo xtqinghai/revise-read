@@ -157,3 +157,32 @@ class CaptureItem:
     snapshot_path: str = ""
     status: str = "pending"
     created_at: str = ""
+
+
+@dataclass(slots=True)
+class TaskItem:
+    id: str
+    title: str
+    kind: str = "task"
+    scope: str = "today"
+    urgency: int = 2
+    importance: int = 2
+    notes: str = ""
+    due_at: str = ""
+    recurrence: str = "none"
+    recurrence_interval: int = 1
+    recurrence_day: int = 0
+    sort_order: int = 0
+    active: bool = True
+    completed_at: str = ""
+    notified_at: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+
+
+@dataclass(slots=True)
+class TaskCompletion:
+    id: str
+    task_id: str
+    scheduled_for: str = ""
+    completed_at: str = ""

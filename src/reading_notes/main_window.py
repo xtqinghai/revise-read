@@ -91,6 +91,8 @@ from reading_notes.sync_service import (
     SyncService,
     WebDavBackend,
 )
+from reading_notes.task_dialogs import TaskManagerDialog
+from reading_notes.task_service import TaskService
 from reading_notes.topic_service import TopicService
 from reading_notes.text_utils import parse_csv
 from reading_notes.window_source import WindowSource
@@ -121,12 +123,18 @@ class MainWindow(QMainWindow):
         self._force_close = False
         self._book_ai_dialog: BookAiDialog | None = None
         self.web_capture = WebCaptureService(database, config.capture_server_port)
+        self.task_service = TaskService(database)
 
         self.setWindowTitle("读书笔记")
         self.resize(1320, 820)
         self.setMinimumSize(980, 620)
         self._build_ui()
         self._build_tray()
+        self.task_reminder_timer = QTimer(self)
+        self.task_reminder_timer.setInterval(30_000)
+        self.task_reminder_timer.timeout.connect(self._check_task_reminders)
+        self.task_reminder_timer.start()
+        QTimer.singleShot(2000, self._check_task_reminders)
 
         if config.capture_server_enabled:
             try:
@@ -245,6 +253,9 @@ class MainWindow(QMainWindow):
         self.review_action = self._action(
             "今日复习", "fa5s.brain", "#027a48", self.open_review
         )
+        self.task_action = self._action(
+            "任务与打卡", "fa5s.tasks", "#b54708", self.open_tasks
+        )
         self.book_ai_action = self._action(
             "书籍问答", "fa5s.comments", "#7a3e9d", self.open_book_ai
         )
@@ -308,6 +319,7 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self.capture_action)
         toolbar.addAction(self.document_action)
         toolbar.addAction(self.ai_action)
+        toolbar.addAction(self.task_action)
         toolbar.addSeparator()
         paused = not self.config.clipboard_enabled
         self.pause_action = QAction(
@@ -364,6 +376,9 @@ class MainWindow(QMainWindow):
         self.learning_menu.addAction(self.reading_card_action)
         self.learning_menu.addAction(self.review_cards_action)
         self.learning_menu.addAction(self.inbox_action)
+
+        self.task_menu = self.menuBar().addMenu("任务")
+        self.task_menu.addAction(self.task_action)
 
         self.book_list = QListWidget()
         self.book_list.setMinimumWidth(180)
@@ -521,6 +536,7 @@ class MainWindow(QMainWindow):
         show_action.triggered.connect(self.show_and_activate)
         menu.addAction(self.capture_action)
         menu.addAction(self.pause_action)
+        menu.addAction(self.task_action)
         menu.addSeparator()
         quit_action = menu.addAction("退出")
         quit_action.triggered.connect(self.quit_application)
@@ -1251,6 +1267,25 @@ class MainWindow(QMainWindow):
             self.config.review_daily_goal,
             self,
         ).exec()
+
+    def open_tasks(self) -> None:
+        TaskManagerDialog(self.task_service, self).exec()
+
+    def _check_task_reminders(self) -> None:
+        try:
+            due = self.task_service.due_reminders()
+        except Exception:
+            LOGGER.exception("检查任务提醒失败")
+            return
+        if not due:
+            return
+        if len(due) == 1:
+            task = due[0]
+            self.notify("任务提醒", task.notes or task.title)
+            return
+        titles = "、".join(task.title for task in due[:5])
+        suffix = f"等 {len(due)} 项" if len(due) > 5 else ""
+        self.notify("任务提醒", f"{titles}{suffix}")
 
     def open_book_ai(self) -> None:
         books = self.database.list_books(include_archived=False)
@@ -2330,7 +2365,8 @@ class MainWindow(QMainWindow):
         status = "校验通过" if preview.valid else "校验失败"
         return (
             f"{status}\n书籍：{preview.book_count}\n摘录：{preview.excerpt_count}\n"
-            f"专题：{preview.topic_count}\n文件：{preview.file_count}\n大小：{preview.size_text}\n"
+            f"专题：{preview.topic_count}\n任务：{preview.task_count}\n"
+            f"打卡：{preview.task_completion_count}\n文件：{preview.file_count}\n大小：{preview.size_text}\n"
             f"创建时间：{preview.created_at}"
         )
 

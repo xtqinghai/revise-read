@@ -12,6 +12,8 @@ from reading_notes.models import (
     Excerpt,
     ReaderState,
     ReviewCard,
+    TaskCompletion,
+    TaskItem,
 )
 from reading_notes.text_utils import title_from_content
 from reading_notes.vector_utils import cosine_similarity, text_vector
@@ -171,6 +173,37 @@ class Database:
             );
             CREATE INDEX IF NOT EXISTS idx_ai_answers_conversation_created
                 ON ai_answer_versions(conversation_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'task',
+                scope TEXT NOT NULL DEFAULT 'today',
+                urgency INTEGER NOT NULL DEFAULT 2,
+                importance INTEGER NOT NULL DEFAULT 2,
+                notes TEXT NOT NULL DEFAULT '',
+                due_at TEXT NOT NULL DEFAULT '',
+                recurrence TEXT NOT NULL DEFAULT 'none',
+                recurrence_interval INTEGER NOT NULL DEFAULT 1,
+                recurrence_day INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 1,
+                completed_at TEXT NOT NULL DEFAULT '',
+                notified_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tasks_active_due
+                ON tasks(active, due_at);
+
+            CREATE TABLE IF NOT EXISTS task_completion_events (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                scheduled_for TEXT NOT NULL DEFAULT '',
+                completed_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_task_completion_events_completed
+                ON task_completion_events(completed_at DESC);
             """
         )
         excerpt_columns = {
@@ -816,6 +849,112 @@ class Database:
         self.connection.execute("DELETE FROM capture_inbox WHERE id = ?", (item_id,))
         self.connection.commit()
 
+    def upsert_task(self, task: TaskItem) -> None:
+        self.connection.execute(
+            """
+            INSERT INTO tasks (
+                id, title, kind, scope, urgency, importance, notes, due_at,
+                recurrence, recurrence_interval, recurrence_day, sort_order,
+                active, completed_at, notified_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                title=excluded.title,
+                kind=excluded.kind,
+                scope=excluded.scope,
+                urgency=excluded.urgency,
+                importance=excluded.importance,
+                notes=excluded.notes,
+                due_at=excluded.due_at,
+                recurrence=excluded.recurrence,
+                recurrence_interval=excluded.recurrence_interval,
+                recurrence_day=excluded.recurrence_day,
+                sort_order=excluded.sort_order,
+                active=excluded.active,
+                completed_at=excluded.completed_at,
+                notified_at=excluded.notified_at,
+                updated_at=excluded.updated_at
+            """,
+            (
+                task.id,
+                task.title,
+                task.kind,
+                task.scope,
+                task.urgency,
+                task.importance,
+                task.notes,
+                task.due_at,
+                task.recurrence,
+                task.recurrence_interval,
+                task.recurrence_day,
+                task.sort_order,
+                int(task.active),
+                task.completed_at,
+                task.notified_at,
+                task.created_at,
+                task.updated_at,
+            ),
+        )
+        self.connection.commit()
+
+    def get_task(self, task_id: str) -> TaskItem | None:
+        row = self.connection.execute(
+            "SELECT * FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        return self._row_to_task(row) if row else None
+
+    def list_tasks(self) -> list[TaskItem]:
+        rows = self.connection.execute(
+            "SELECT * FROM tasks ORDER BY sort_order, created_at, id"
+        ).fetchall()
+        return [self._row_to_task(row) for row in rows]
+
+    def next_task_order(self) -> int:
+        row = self.connection.execute(
+            "SELECT COALESCE(MAX(sort_order), 0) + 1 AS next_order FROM tasks"
+        ).fetchone()
+        return int(row["next_order"])
+
+    def reorder_tasks(self, task_ids: list[str]) -> None:
+        self.connection.executemany(
+            "UPDATE tasks SET sort_order = ? WHERE id = ?",
+            ((index, task_id) for index, task_id in enumerate(task_ids, 1)),
+        )
+        self.connection.commit()
+
+    def delete_task(self, task_id: str) -> None:
+        self.connection.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        self.connection.commit()
+
+    def insert_task_completion(self, completion: TaskCompletion) -> None:
+        self.connection.execute(
+            "INSERT OR IGNORE INTO task_completion_events "
+            "(id, task_id, scheduled_for, completed_at) VALUES (?, ?, ?, ?)",
+            (
+                completion.id,
+                completion.task_id,
+                completion.scheduled_for,
+                completion.completed_at,
+            ),
+        )
+        self.connection.commit()
+
+    def list_task_completions(
+        self, task_id: str | None = None, limit: int = 500
+    ) -> list[TaskCompletion]:
+        if task_id:
+            rows = self.connection.execute(
+                "SELECT * FROM task_completion_events WHERE task_id = ? "
+                "ORDER BY completed_at DESC LIMIT ?",
+                (task_id, limit),
+            ).fetchall()
+        else:
+            rows = self.connection.execute(
+                "SELECT * FROM task_completion_events "
+                "ORDER BY completed_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [self._row_to_task_completion(row) for row in rows]
+
     def _normalize_excerpt_order(self, book_id: str) -> None:
         rows = self.connection.execute(
             "SELECT id FROM excerpts WHERE book_id = ? ORDER BY sort_order, created_at, id",
@@ -973,6 +1112,37 @@ class Database:
             reviewed_at=row["reviewed_at"],
             deck=row["deck"],
             suspended=bool(row["suspended"]),
+        )
+
+    @staticmethod
+    def _row_to_task(row: sqlite3.Row) -> TaskItem:
+        return TaskItem(
+            id=row["id"],
+            title=row["title"],
+            kind=row["kind"],
+            scope=row["scope"],
+            urgency=int(row["urgency"]),
+            importance=int(row["importance"]),
+            notes=row["notes"],
+            due_at=row["due_at"],
+            recurrence=row["recurrence"],
+            recurrence_interval=int(row["recurrence_interval"]),
+            recurrence_day=int(row["recurrence_day"]),
+            sort_order=int(row["sort_order"]),
+            active=bool(row["active"]),
+            completed_at=row["completed_at"],
+            notified_at=row["notified_at"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _row_to_task_completion(row: sqlite3.Row) -> TaskCompletion:
+        return TaskCompletion(
+            id=row["id"],
+            task_id=row["task_id"],
+            scheduled_for=row["scheduled_for"],
+            completed_at=row["completed_at"],
         )
 
     @staticmethod
