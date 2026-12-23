@@ -166,12 +166,14 @@ class NoteService:
 
     def update_excerpt(self, excerpt: Excerpt) -> Excerpt:
         book = self._require_book(excerpt.book_id)
-        self.history.capture(excerpt.id, Path(excerpt.markdown_path))
         excerpt.content = normalize_text(excerpt.content)
         if not excerpt.content:
             raise ValueError("摘录内容不能为空")
         excerpt.title = excerpt.title.strip() or title_from_content(excerpt.content)
         excerpt.content_hash = content_hash(excerpt.content)
+        if self.database.has_duplicate_content(excerpt):
+            raise DuplicateExcerptError("当前书籍中已存在相同摘录")
+        self.history.capture(excerpt.id, Path(excerpt.markdown_path))
         excerpt.updated_at = now_iso()
         self.write_excerpt_markdown(excerpt, book)
         self.database.update_excerpt(excerpt)
@@ -423,6 +425,8 @@ class NoteService:
             "tags": excerpt.tags,
             "keywords": excerpt.keywords,
         }
+        if excerpt.ai_summary_hash:
+            frontmatter["ai_summary_hash"] = excerpt.ai_summary_hash
         if image_link:
             frontmatter["image"] = image_link
         if figure_link:
@@ -512,6 +516,7 @@ class NoteService:
             source_page=int(metadata.get("source_page") or 0),
             source_chapter=str(metadata.get("source_chapter") or ""),
             summary=section("一句话总结"),
+            ai_summary_hash=str(metadata.get("ai_summary_hash") or ""),
             thoughts=section("我的思考"),
             questions=questions,
             keywords=[str(item) for item in metadata.get("keywords", [])],

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import difflib
+import sys
 from dataclasses import replace
 from pathlib import Path
 
@@ -549,6 +550,9 @@ class SettingsDialog(QDialog):
         self.min_length.setValue(config.clipboard_min_length)
         self.excluded_edit = QLineEdit(config.excluded_apps)
         self.hotkey_edit = QLineEdit(config.capture_hotkey)
+        if sys.platform == "darwin":
+            self.excluded_edit.setToolTip("填写应用名称，以英文逗号分隔，例如 1Password,Bitwarden")
+            self.hotkey_edit.setToolTip("例如 <ctrl>+<alt>+s，alt 对应 Option，cmd 对应 Command")
         self.ocr_combo = QComboBox()
         self.ocr_combo.addItem("RapidOCR", "rapidocr")
         self.ocr_combo.setCurrentIndex(max(0, self.ocr_combo.findData(config.ocr_provider)))
@@ -557,13 +561,13 @@ class SettingsDialog(QDialog):
         self.ai_key_edit = QLineEdit(config.ai_api_key)
         self.ai_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
         self.ai_model_edit = QLineEdit(config.ai_model)
-        ollama_button = QPushButton("Ollama")
+        ollama_button = QPushButton("使用 Ollama 预设")
         ollama_button.clicked.connect(
             lambda: self._apply_ai_preset(
                 "http://127.0.0.1:11434/v1", "llama3.1", ""
             )
         )
-        lmstudio_button = QPushButton("LM Studio")
+        lmstudio_button = QPushButton("使用 LM Studio 预设")
         lmstudio_button.clicked.connect(
             lambda: self._apply_ai_preset(
                 "http://127.0.0.1:1234/v1", "local-model", ""

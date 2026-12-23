@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 
+from reading_notes.text_utils import content_hash
+
 
 @dataclass(slots=True)
 class Book:
@@ -44,6 +46,11 @@ class Excerpt:
     figure_path: str = ""
     content_hash: str = ""
     raw_hash: str = ""
+    ai_summary_hash: str = ""
+
+    def set_ai_summary(self, text: str) -> None:
+        self.summary = text.strip()
+        self.ai_summary_hash = content_hash(self.summary) if self.summary else ""
 
     @property
     def created_datetime(self) -> datetime:

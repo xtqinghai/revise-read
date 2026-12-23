@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 import logging
+import sys
 
-from pynput import keyboard
 from PySide6.QtCore import QObject, Signal
 
 
@@ -15,11 +15,18 @@ class HotkeyService(QObject):
 
     def __init__(self) -> None:
         super().__init__()
-        self._listener: keyboard.GlobalHotKeys | None = None
+        self._listener = None
 
     def start(self, hotkey: str) -> None:
         self.stop()
         try:
+            if sys.platform == "darwin":
+                from reading_notes.mac_hotkey import MacHotkey
+
+                self._listener = MacHotkey(hotkey, self.capture_requested.emit)
+                return
+            from pynput import keyboard
+
             self._listener = keyboard.GlobalHotKeys({hotkey: self.capture_requested.emit})
             self._listener.start()
         except Exception as exc:

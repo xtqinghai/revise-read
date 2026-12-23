@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sys
 import tomllib
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -16,7 +17,10 @@ class AppConfig:
     current_book_id: str = ""
     clipboard_enabled: bool = True
     clipboard_min_length: int = 8
-    excluded_apps: str = "KeePass.exe,1Password.exe,Bitwarden.exe"
+    excluded_apps: str = (
+        "KeePass,KeePassXC,1Password,Bitwarden,Passwords,密码"
+        if sys.platform == "darwin" else "KeePass.exe,1Password.exe,Bitwarden.exe"
+    )
     capture_hotkey: str = "<ctrl>+<alt>+s"
     ocr_provider: str = "rapidocr"
     ocr_model_dir: str = ""

@@ -9,11 +9,14 @@ description = "Local-first desktop tool for collecting and organizing reading ex
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "PySide6>=6.8,<7",
+    "PySide6>=6.8,<7; sys_platform != 'darwin'",
+    "PySide6-Essentials>=6.8,<7; sys_platform == 'darwin'",
     "PyYAML>=6.0.2,<7",
     "QtAwesome>=1.4,<2",
     "platformdirs>=4.3,<5",
-    "pynput>=1.7.7,<2",
+    "pynput>=1.7.7,<2; sys_platform != 'darwin'",
+    "pyobjc-framework-Cocoa>=10.3; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10.3; sys_platform == 'darwin'",
     "Send2Trash>=1.8.3,<2",
     "PyMuPDF>=1.25,<2",
     "EbookLib>=0.19,<1",
@@ -23,7 +26,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-ocr = ["rapidocr-onnxruntime>=1.4.4,<2"]
+ocr = ["rapidocr-onnxruntime>=1.4.4,<2", "Pillow>=10"]
 dev = ["pytest>=8.3,<9", "pytest-cov>=6,<7"]
 
 [project.gui-scripts]

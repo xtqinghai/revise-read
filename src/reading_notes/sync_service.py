@@ -143,6 +143,10 @@ class SyncService:
         remote_files = _string_map(remote_manifest.get("files"))
         tombstones = _string_map(remote_manifest.get("tombstones"))
         local_files = self._scan_local()
+        # 忽略 Finder 新增的元数据，已存在的同步记录仍按原规则处理。
+        for relative in local_files.keys() - base_files.keys() - remote_files.keys():
+            if PurePosixPath(relative).name == ".DS_Store":
+                del local_files[relative]
         library_id = self._resolve_library_id(
             remote_manifest, local_files, remote_files
         )

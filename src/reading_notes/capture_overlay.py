@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtCore import QPoint, QRect, Qt, Signal
 from PySide6.QtGui import QColor, QCursor, QImage, QMouseEvent, QPainter, QPaintEvent, QPen
 from PySide6.QtWidgets import QApplication, QWidget
@@ -26,6 +28,12 @@ class CaptureOverlay(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def start(self) -> None:
+        if sys.platform == "darwin":
+            # 从其他应用按下快捷键时，macOS 默认会隐藏非活动应用的工具窗口。
+            from AppKit import NSApplication
+
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow)
+            NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
         self.show()
         self.raise_()
         self.activateWindow()

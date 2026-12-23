@@ -723,9 +723,10 @@ class BookAiDialog(QDialog):
 
 
 class CaptureInboxDialog(QDialog):
+    action_requested = Signal(str)
+
     def __init__(self, captures: list[CaptureItem], books: list[Book], parent=None) -> None:  # type: ignore[no-untyped-def]
         super().__init__(parent)
-        self.action = ""
         self.setWindowTitle("网页剪藏收件箱")
         self.resize(900, 600)
         self.items = QListWidget()
@@ -735,6 +736,7 @@ class CaptureInboxDialog(QDialog):
             self.items.addItem(item)
         self.items.currentItemChanged.connect(self._select)
         self.preview = QTextBrowser()
+        self.preview.setPlaceholderText("收件箱为空")
         self._captures = {item.id: item for item in captures}
         self.book_combo = QComboBox()
         for book in books:
@@ -742,9 +744,10 @@ class CaptureInboxDialog(QDialog):
         import_button = QPushButton(qta.icon("fa5s.inbox"), "转为摘录")
         snapshot_button = QPushButton(qta.icon("fa5s.archive"), "查看网页快照")
         delete_button = QPushButton(qta.icon("fa5s.trash-alt"), "删除")
-        import_button.clicked.connect(lambda: self._finish("import"))
-        snapshot_button.clicked.connect(lambda: self._finish("snapshot"))
-        delete_button.clicked.connect(lambda: self._finish("delete"))
+        self.action_buttons = (import_button, snapshot_button, delete_button)
+        import_button.clicked.connect(lambda: self.action_requested.emit("import"))
+        snapshot_button.clicked.connect(lambda: self.action_requested.emit("snapshot"))
+        delete_button.clicked.connect(lambda: self.action_requested.emit("delete"))
         splitter = QSplitter()
         splitter.addWidget(self.items)
         splitter.addWidget(self.preview)
@@ -763,9 +766,14 @@ class CaptureInboxDialog(QDialog):
         layout.addWidget(close_box)
         if self.items.count():
             self.items.setCurrentRow(0)
+        else:
+            self._select(None)
 
     def _select(self, current: QListWidgetItem | None, _previous=None) -> None:  # type: ignore[no-untyped-def]
         item = self.selected_capture()
+        for button in self.action_buttons:
+            button.setEnabled(item is not None)
+        self.book_combo.setEnabled(item is not None)
         self.preview.setPlainText(
             f"{item.title}\n\n{item.content}\n\n来源：{item.url}" if item else ""
         )
@@ -777,11 +785,14 @@ class CaptureInboxDialog(QDialog):
     def selected_book_id(self) -> str:
         return str(self.book_combo.currentData() or "")
 
-    def _finish(self, action: str) -> None:
-        if not self.selected_capture():
+    def remove_selected(self) -> None:
+        capture = self.selected_capture()
+        if not capture:
             return
-        self.action = action
-        self.accept()
+        row = self.items.currentRow()
+        self._captures.pop(capture.id)
+        self.items.takeItem(row)
+        self.items.setCurrentRow(min(row, self.items.count() - 1))
 
 
 class MultiFormatExportDialog(QDialog):

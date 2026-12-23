@@ -26,7 +26,7 @@ class OcrService:
                 from rapidocr_onnxruntime import RapidOCR
             except ImportError as exc:
                 raise OcrUnavailableError(
-                    "未安装 RapidOCR，请执行 pip install -e .[ocr]"
+                    "未安装 RapidOCR，请执行 python -m pip install -e '.[ocr]'"
                 ) from exc
             options: dict[str, str] = {}
             model_dir = Path(self.model_dir) if self.model_dir else None

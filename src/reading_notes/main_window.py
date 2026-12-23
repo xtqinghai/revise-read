@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 import hashlib
 import json
 import uuid
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
 import qtawesome as qta
-from PySide6.QtCore import QRect, QSize, Qt, QThreadPool, QTimer, QUrl
+from PySide6.QtCore import QRect, QSignalBlocker, QSize, Qt, QThreadPool, QTimer, QUrl
 from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
@@ -94,7 +96,7 @@ from reading_notes.sync_service import (
 from reading_notes.task_dialogs import TaskManagerDialog
 from reading_notes.task_service import TaskService
 from reading_notes.topic_service import TopicService
-from reading_notes.text_utils import parse_csv
+from reading_notes.text_utils import content_hash, parse_csv
 from reading_notes.window_source import WindowSource
 from reading_notes.workers import FunctionWorker, ProgressWorker
 from reading_notes.web_capture_service import WebCaptureService
@@ -117,6 +119,7 @@ class MainWindow(QMainWindow):
         self.database = database
         self.notes = notes
         self.current_excerpt: Excerpt | None = None
+        self._saved_editor_values: dict[str, str | list[str]] = {}
         self.capture_overlay: CaptureOverlay | None = None
         self.thread_pool = QThreadPool.globalInstance()
         self._workers: set[FunctionWorker | ProgressWorker] = set()
@@ -130,6 +133,10 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(980, 620)
         self._build_ui()
         self._build_tray()
+        self.autosave_timer = QTimer(self)
+        self.autosave_timer.setInterval(5000)
+        self.autosave_timer.timeout.connect(lambda: self.save_current_excerpt(automatic=True))
+        self.autosave_timer.start()
         self.task_reminder_timer = QTimer(self)
         self.task_reminder_timer.setInterval(30_000)
         self.task_reminder_timer.timeout.connect(self._check_task_reminders)
@@ -379,6 +386,13 @@ class MainWindow(QMainWindow):
 
         self.task_menu = self.menuBar().addMenu("任务")
         self.task_menu.addAction(self.task_action)
+        if sys.platform == "darwin":
+            self.settings_action.setMenuRole(QAction.MenuRole.PreferencesRole)
+            self.data_menu.addAction(self.settings_action)
+            quit_action = QAction("退出读书笔记", self)
+            quit_action.setMenuRole(QAction.MenuRole.QuitRole)
+            quit_action.triggered.connect(self.quit_application)
+            self.data_menu.addAction(quit_action)
 
         self.book_list = QListWidget()
         self.book_list.setMinimumWidth(180)
@@ -441,8 +455,11 @@ class MainWindow(QMainWindow):
         self.title_edit.setPlaceholderText("摘录标题")
         self.content_edit = QTextEdit()
         self.content_edit.setPlaceholderText("摘录内容")
+        self.summary_label = QLabel("AI 一句话总结")
         self.summary_edit = QTextEdit()
         self.summary_edit.setFixedHeight(72)
+        self.summary_edit.setPlaceholderText("点击工具栏的“AI 总结”生成，也可以手动填写")
+        self.summary_edit.textChanged.connect(self._update_summary_label)
         self.keywords_edit = QLineEdit()
         self.tags_edit = TagSelector()
         self.questions_edit = QTextEdit()
@@ -461,6 +478,7 @@ class MainWindow(QMainWindow):
         self.related_list.itemDoubleClicked.connect(self._open_related_excerpt)
         self.backlink_list = QListWidget()
         self.backlink_list.setFixedHeight(72)
+        self.backlink_list.setToolTip("这里列出引用当前摘录的专题笔记。双击标题打开专题。")
         self.backlink_list.itemDoubleClicked.connect(self._open_backlink_topic)
         self.media_preview = ClickableImageLabel()
         self.media_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -483,13 +501,13 @@ class MainWindow(QMainWindow):
         self.markdown_button = QPushButton("打开 Markdown")
         self.markdown_button.clicked.connect(self.open_markdown)
         self.save_button = QPushButton("保存")
-        self.save_button.clicked.connect(self.save_current_excerpt)
+        self.save_button.clicked.connect(lambda: self.save_current_excerpt(manual=True))
 
         editor_form = QFormLayout()
         editor_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         editor_form.addRow("标题", self.title_edit)
         editor_form.addRow("摘录", self.content_edit)
-        editor_form.addRow("一句话总结", self.summary_edit)
+        editor_form.addRow(self.summary_label, self.summary_edit)
         editor_form.addRow("关键词", self.keywords_edit)
         editor_form.addRow("标签", self.tags_edit)
         editor_form.addRow("思考问题", self.questions_edit)
@@ -528,10 +546,9 @@ class MainWindow(QMainWindow):
         self._set_editor_enabled(False)
 
     def _build_tray(self) -> None:
-        icon = self._icon("fa5s.book-reader", "#0b65d8")
-        self.setWindowIcon(icon)
-        self.tray = QSystemTrayIcon(icon, self)
-        menu = QMenu()
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
+        self.tray.setToolTip("读书笔记")
+        menu = QMenu(self)
         show_action = menu.addAction("打开")
         show_action.triggered.connect(self.show_and_activate)
         menu.addAction(self.capture_action)
@@ -558,7 +575,17 @@ class MainWindow(QMainWindow):
         action.triggered.connect(slot)
         return action
 
-    def refresh_books(self) -> None:
+    @staticmethod
+    def _update_excerpt_item(item: QListWidgetItem, excerpt: Excerpt) -> None:
+        title = excerpt.title or "未命名摘录"
+        display_tags = excerpt.tags or excerpt.keywords
+        tag_line = "  ".join(f"#{tag}" for tag in display_tags[:4])
+        if not tag_line:
+            tag_line = f"{excerpt.created_at[:10]} · {excerpt.source_type}"
+        item.setText(f"{excerpt.sort_order}. {title}\n{tag_line}")
+        item.setToolTip(excerpt.content)
+
+    def refresh_books(self, *, focus: Excerpt | None = None) -> None:
         self.book_list.blockSignals(True)
         self.book_list.clear()
         current_item = None
@@ -585,35 +612,39 @@ class MainWindow(QMainWindow):
         self.delete_book_action.setEnabled(has_book)
         self.new_note_action.setEnabled(has_book)
         self.capture_action.setEnabled(has_book)
-        self.refresh_excerpts()
+        self.refresh_excerpts(focus=focus)
 
-    def refresh_excerpts(self) -> None:
+    def refresh_excerpts(self, *, focus: Excerpt | None = None) -> None:
+        if not self.save_current_excerpt():
+            return
         book_id = self.config.current_book_id or None
-        if self.semantic_search_check.isChecked() and self.search_edit.text().strip():
-            excerpts = self.database.semantic_search(
-                self.search_edit.text(), book_id=book_id
-            )
+        query = self.search_edit.text().strip()
+        if query and self.semantic_search_check.isChecked():
+            excerpts = self.database.semantic_search(query, book_id=book_id)
         else:
-            excerpts = self.database.search(self.search_edit.text(), book_id=book_id)
-        can_reorder = bool(book_id and not self.search_edit.text().strip())
+            # 书内按顺序展示全部摘录，避免新增项被搜索结果的数量上限截掉。
+            limit = -1 if book_id and not query else 200
+            excerpts = self.database.search(query, book_id=book_id, limit=limit)
+        if query and focus and not any(item.id == focus.id for item in excerpts):
+            with QSignalBlocker(self.search_edit):
+                self.search_edit.clear()
+            query = ""
+            excerpts = self.database.list_excerpts(book_id=book_id, limit=-1)
+        can_reorder = bool(book_id and not query)
         self.excerpt_list.setDragDropMode(
             QAbstractItemView.DragDropMode.InternalMove
             if can_reorder
             else QAbstractItemView.DragDropMode.NoDragDrop
         )
-        selected_id = self.current_excerpt.id if self.current_excerpt else ""
+        selected = focus or self.current_excerpt
+        selected_id = selected.id if selected else ""
         self.excerpt_list.blockSignals(True)
         self.excerpt_list.clear()
         selected_item = None
         for excerpt in excerpts:
-            title = excerpt.title or "未命名摘录"
-            display_tags = excerpt.tags or excerpt.keywords
-            tag_line = "  ".join(f"#{tag}" for tag in display_tags[:4])
-            if not tag_line:
-                tag_line = f"{excerpt.created_at[:10]} · {excerpt.source_type}"
-            item = QListWidgetItem(f"{excerpt.sort_order}. {title}\n{tag_line}")
+            item = QListWidgetItem()
+            self._update_excerpt_item(item, excerpt)
             item.setData(Qt.ItemDataRole.UserRole, excerpt.id)
-            item.setToolTip(excerpt.content)
             self.excerpt_list.addItem(item)
             if excerpt.id == selected_id:
                 selected_item = item
@@ -627,8 +658,15 @@ class MainWindow(QMainWindow):
         if not selected_item:
             self.current_excerpt = None
             self._clear_editor()
+        elif focus:
+            # 重建列表时已屏蔽选中信号。只有显式跳转才重填编辑器，保留普通刷新时的草稿。
+            self.current_excerpt = focus
+            self._load_editor(focus)
+            self.excerpt_list.scrollToItem(selected_item)
 
     def new_book(self) -> None:
+        if not self.save_current_excerpt():
+            return
         dialog = BookDialog(self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -681,7 +719,7 @@ class MainWindow(QMainWindow):
         self.notify("书籍已删除", f"《{book.title}》已移入应用回收站")
 
     def new_note(self) -> None:
-        if not self._has_current_book("新建摘录"):
+        if not self._has_current_book("新建摘录") or not self.save_current_excerpt():
             return
         text, accepted = QInputDialog.getMultiLineText(self, "新建摘录", "摘录内容")
         if not accepted or not text.strip():
@@ -702,9 +740,7 @@ class MainWindow(QMainWindow):
         except DuplicateExcerptError as exc:
             self.notify("未保存", str(exc))
             return
-        self.current_excerpt = excerpt
-        self.refresh_excerpts()
-        self._select_excerpt(excerpt.id)
+        self.refresh_excerpts(focus=excerpt)
 
     def delete_note(self) -> None:
         excerpt = self.current_excerpt
@@ -732,8 +768,11 @@ class MainWindow(QMainWindow):
         self.notify("摘录已删除", preview)
 
     def _book_selected(self, current: QListWidgetItem | None, previous=None) -> None:  # type: ignore[no-untyped-def]
-        del previous
         if not current:
+            return
+        if not self.save_current_excerpt():
+            with QSignalBlocker(self.book_list):
+                self.book_list.setCurrentItem(previous)
             return
         self.config.current_book_id = str(current.data(Qt.ItemDataRole.UserRole))
         self.config_store.save(self.config)
@@ -741,7 +780,10 @@ class MainWindow(QMainWindow):
         self.refresh_excerpts()
 
     def _excerpt_selected(self, current: QListWidgetItem | None, previous=None) -> None:  # type: ignore[no-untyped-def]
-        del previous
+        if not self.save_current_excerpt():
+            with QSignalBlocker(self.excerpt_list):
+                self.excerpt_list.setCurrentItem(previous)
+            return
         if not current:
             self.current_excerpt = None
             self._clear_editor()
@@ -758,6 +800,8 @@ class MainWindow(QMainWindow):
         )
 
     def move_current_excerpt(self, offset: int) -> None:
+        if not self.save_current_excerpt():
+            return
         if self.search_edit.text().strip():
             self.notify("调整顺序", "请先清空搜索条件")
             return
@@ -809,6 +853,7 @@ class MainWindow(QMainWindow):
         self.tags_edit.setText(", ".join(excerpt.tags))
         self.questions_edit.setPlainText("\n".join(excerpt.questions))
         self.thoughts_edit.setPlainText(excerpt.thoughts)
+        self._saved_editor_values = self._editor_values()
         source = excerpt.source_app
         if excerpt.source_window:
             source = f"{source} · {excerpt.source_window}" if source else excerpt.source_window
@@ -826,13 +871,7 @@ class MainWindow(QMainWindow):
             item = QListWidgetItem(related.title)
             item.setData(Qt.ItemDataRole.UserRole, related.id)
             self.related_list.addItem(item)
-        self.backlink_list.clear()
-        for topic in TopicService(
-            Path(self.config.library_dir), self.database
-        ).backlinks(excerpt):
-            item = QListWidgetItem(topic.title)
-            item.setData(Qt.ItemDataRole.UserRole, topic.path)
-            self.backlink_list.addItem(item)
+        self._refresh_backlinks()
         self.image_button.setVisible(bool(excerpt.image_path))
         self.reocr_button.setVisible(bool(excerpt.image_path))
         preview_path = excerpt.figure_path or excerpt.image_path
@@ -856,7 +895,27 @@ class MainWindow(QMainWindow):
             self.preview_image_path = ""
             self.media_preview.setVisible(False)
 
+    def _update_summary_label(self) -> None:
+        text = self.summary_edit.toPlainText().strip()
+        saved_hash = self.current_excerpt.ai_summary_hash if self.current_excerpt else ""
+        generated = bool(saved_hash and saved_hash == content_hash(text))
+        self.summary_label.setText("AI 一句话总结" if generated or not text else "一句话总结")
+        self.summary_label.setToolTip(
+            "这段总结由 AI 生成。" if generated else "仅在总结与 AI 生成的原文一致时标注 AI。"
+        )
+
+    def _refresh_backlinks(self) -> None:
+        self.backlink_list.clear()
+        if not self.current_excerpt:
+            return
+        topics = TopicService(Path(self.config.library_dir), self.database)
+        for topic in topics.backlinks(self.current_excerpt):
+            item = QListWidgetItem(topic.title)
+            item.setData(Qt.ItemDataRole.UserRole, topic.path)
+            self.backlink_list.addItem(item)
+
     def _clear_editor(self) -> None:
+        self._saved_editor_values.clear()
         for editor in (self.content_edit, self.summary_edit, self.questions_edit, self.thoughts_edit):
             editor.clear()
         self.keywords_edit.clear()
@@ -887,29 +946,54 @@ class MainWindow(QMainWindow):
         ):
             widget.setEnabled(enabled)
 
-    def save_current_excerpt(self) -> bool:
+    def _editor_values(self) -> dict[str, str | list[str]]:
+        return {
+            "title": self.title_edit.text().strip(),
+            "content": self.content_edit.toPlainText(),
+            "summary": self.summary_edit.toPlainText().strip(),
+            "keywords": parse_csv(self.keywords_edit.text()),
+            "tags": parse_csv(self.tags_edit.text()),
+            "questions": [
+                line.strip().removeprefix("- ").strip()
+                for line in self.questions_edit.toPlainText().splitlines()
+                if line.strip()
+            ],
+            "thoughts": self.thoughts_edit.toPlainText().strip(),
+        }
+
+    def save_current_excerpt(self, *, automatic: bool = False, manual: bool = False) -> bool:
         if not self.current_excerpt:
             return True
-        excerpt = self.current_excerpt
-        excerpt.title = self.title_edit.text().strip()
-        excerpt.content = self.content_edit.toPlainText()
-        excerpt.summary = self.summary_edit.toPlainText().strip()
-        excerpt.keywords = parse_csv(self.keywords_edit.text())
-        excerpt.tags = parse_csv(self.tags_edit.text())
-        excerpt.questions = [
-            line.strip().removeprefix("- ").strip()
-            for line in self.questions_edit.toPlainText().splitlines()
-            if line.strip()
-        ]
-        excerpt.thoughts = self.thoughts_edit.toPlainText().strip()
+        values = self._editor_values()
+        changes = {
+            key: value for key, value in values.items()
+            if value != self._saved_editor_values.get(key)
+        }
+        if not changes:
+            if manual:
+                self.statusBar().showMessage("已保存", 3000)
+            return True
         try:
-            self.notes.update_excerpt(excerpt)
-        except (ValueError, DuplicateExcerptError) as exc:
-            QMessageBox.warning(self, "保存失败", str(exc))
+            # 只合并编辑过的字段，避免覆盖批量标签等操作写入的最新数据。
+            latest = self.database.get_excerpt(self.current_excerpt.id)
+            if not latest:
+                raise ValueError("找不到当前摘录，请先复制并保留修改内容。")
+            excerpt = self.notes.update_excerpt(replace(latest, **changes))
+        except Exception as exc:
+            if automatic:
+                self.statusBar().showMessage(f"自动保存失败，将重试：{exc}", 5000)
+            else:
+                QMessageBox.warning(self, "保存失败", str(exc))
             return False
-        self.statusBar().showMessage("已保存", 3000)
-        self.refresh_excerpts()
-        self._select_excerpt(excerpt.id)
+        self.current_excerpt = excerpt
+        self._saved_editor_values = values
+        # 不重建列表或编辑区，保留输入光标、多选和滚动位置。
+        for row in range(self.excerpt_list.count()):
+            item = self.excerpt_list.item(row)
+            if item.data(Qt.ItemDataRole.UserRole) == excerpt.id:
+                self._update_excerpt_item(item, excerpt)
+                break
+        self.statusBar().showMessage("已自动保存" if automatic else "已保存", 3000)
         return True
 
     def _save_clipboard_text(self, text: str, source: WindowSource) -> None:
@@ -946,7 +1030,22 @@ class MainWindow(QMainWindow):
             return
         if self.capture_overlay:
             return
+        if sys.platform == "darwin":
+            import Quartz
+
+            if not (Quartz.CGPreflightScreenCaptureAccess() or Quartz.CGRequestScreenCaptureAccess()):
+                QMessageBox.information(
+                    self, "截图权限",
+                    "请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中允许读书笔记"
+                    "或启动它的终端录制屏幕，然后退出并重新打开程序。",
+                )
+                return
         self.capture_overlay = CaptureOverlay()
+        if self.capture_overlay.background.isNull():
+            self.capture_overlay.deleteLater()
+            self.capture_overlay = None
+            QMessageBox.warning(self, "截图失败", "未能获取屏幕图像，请检查屏幕录制权限。")
+            return
         self.capture_overlay.captured.connect(self._capture_ready)
         self.capture_overlay.cancelled.connect(self._capture_cancelled)
         self.capture_overlay.destroyed.connect(lambda: setattr(self, "capture_overlay", None))
@@ -1045,7 +1144,7 @@ class MainWindow(QMainWindow):
         self.reocr_button.setEnabled(True)
         dialog = OcrReviewDialog(image, text, error, figure_rect, self)
         figure_temp_path: Path | None = None
-        if dialog.exec() == QDialog.DialogCode.Accepted:
+        if dialog.exec() == QDialog.DialogCode.Accepted and self.save_current_excerpt():
             try:
                 if figure_rect and dialog.keep_figure():
                     temp_dir = Path(self.config.library_dir) / ".reader" / "tmp"
@@ -1074,9 +1173,7 @@ class MainWindow(QMainWindow):
                 LOGGER.exception("保存 OCR 摘录失败")
                 QMessageBox.warning(self, "保存失败", str(exc))
             else:
-                self.current_excerpt = excerpt
-                self.refresh_excerpts()
-                self._select_excerpt(excerpt.id)
+                self.refresh_excerpts(focus=excerpt)
                 self.notify("截图摘录已保存", excerpt.content[:80])
         if delete_source:
             source_path.unlink(missing_ok=True)
@@ -1107,11 +1204,13 @@ class MainWindow(QMainWindow):
         if not isinstance(result, AiResult):
             self._ai_failed("AI 返回了无法识别的结果")
             return
+        if not self.save_current_excerpt():
+            return
         excerpt = self.database.get_excerpt(excerpt_id)
         if not excerpt:
             return
         excerpt.title = result.title or excerpt.title
-        excerpt.summary = result.summary
+        excerpt.set_ai_summary(result.summary)
         excerpt.keywords = result.keywords
         excerpt.tags = list(dict.fromkeys([*excerpt.tags, *result.tags]))
         excerpt.questions = result.questions
@@ -1216,7 +1315,7 @@ class MainWindow(QMainWindow):
         return [str(item.data(Qt.ItemDataRole.UserRole)) for item in items]
 
     def open_reader(self) -> None:
-        if not self._has_current_book("内置阅读"):
+        if not self._has_current_book("内置阅读") or not self.save_current_excerpt():
             return
         filename, _filter = QFileDialog.getOpenFileName(
             self,
@@ -1242,8 +1341,7 @@ class MainWindow(QMainWindow):
             except (ValueError, DuplicateExcerptError) as exc:
                 QMessageBox.warning(self, "保存摘录失败", str(exc))
                 return
-            self.current_excerpt = excerpt
-            self.refresh_excerpts()
+            self.refresh_excerpts(focus=excerpt)
             self.statusBar().showMessage("已从阅读器保存摘录", 4000)
 
         try:
@@ -1377,11 +1475,14 @@ class MainWindow(QMainWindow):
             topic = TopicService(
                 Path(self.config.library_dir), self.database
             ).create_generated(value.title, value.answer, value.citations)
+            self._refresh_backlinks()
             QDesktopServices.openUrl(QUrl.fromLocalFile(topic.path))
         except Exception as exc:
             QMessageBox.warning(self, "保存专题失败", str(exc))
 
     def _open_ai_citation(self, excerpt_id: str) -> None:
+        if not self.save_current_excerpt():
+            return
         excerpt = self.database.get_excerpt(excerpt_id)
         if not excerpt:
             return
@@ -1389,8 +1490,7 @@ class MainWindow(QMainWindow):
             self._book_ai_dialog.accept()
         self.config.current_book_id = excerpt.book_id
         self.config_store.save(self.config)
-        self.refresh_books()
-        self._select_excerpt(excerpt_id)
+        self.refresh_books(focus=excerpt)
 
     def _save_ai_history(self, value: AiAnswer) -> AiAnswerVersion | None:
         pending = getattr(self, "_pending_book_ai", {})
@@ -1471,6 +1571,7 @@ class MainWindow(QMainWindow):
             topic = TopicService(
                 Path(self.config.library_dir), self.database
             ).create_generated(value.title or "AI 读书卡片", value.answer, excerpt_ids)
+            self._refresh_backlinks()
             QDesktopServices.openUrl(QUrl.fromLocalFile(topic.path))
         except Exception as exc:
             QMessageBox.warning(self, "生成读书卡片失败", str(exc))
@@ -1550,7 +1651,7 @@ class MainWindow(QMainWindow):
                 skipped += 1
                 continue
             excerpt.title = card.question[:60]
-            excerpt.summary = card.answer
+            excerpt.set_ai_summary(card.answer)
             excerpt.questions = [card.question]
             excerpt.keywords = card.tags
             self.notes.update_excerpt(excerpt)
@@ -1571,6 +1672,8 @@ class MainWindow(QMainWindow):
         QMessageBox.warning(self, "生成复习卡失败", error)
 
     def open_capture_inbox(self) -> None:
+        if not self.save_current_excerpt():
+            return
         captures = self.database.list_captures()
         if not captures:
             QMessageBox.information(
@@ -1584,21 +1687,31 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "剪藏收件箱", "请先新建一本书。")
             return
         dialog = CaptureInboxDialog(captures, books, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
+        dialog.action_requested.connect(
+            lambda action: self._handle_capture_action(dialog, action)
+        )
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _handle_capture_action(self, dialog: CaptureInboxDialog, action: str) -> None:
         capture = dialog.selected_capture()
         if not capture:
             return
-        if dialog.action == "delete":
-            WebCaptureService(
-                self.database, self.config.capture_server_port
-            ).delete(capture.id)
+        if action == "delete":
+            try:
+                self.web_capture.delete(capture.id)
+            except Exception as exc:
+                QMessageBox.warning(dialog, "剪藏删除失败", str(exc))
+                return
+            dialog.remove_selected()
             return
-        if dialog.action == "snapshot":
+        if action == "snapshot":
             if capture.snapshot_path and Path(capture.snapshot_path).exists():
                 QDesktopServices.openUrl(QUrl.fromLocalFile(capture.snapshot_path))
             else:
-                QMessageBox.information(self, "网页快照", "这条剪藏没有保存网页快照。")
+                QMessageBox.information(dialog, "网页快照", "这条剪藏没有保存网页快照。")
+            return
+        if action != "import":
             return
         try:
             excerpt = self.notes.add_web_excerpt(
@@ -1612,13 +1725,12 @@ class MainWindow(QMainWindow):
                 else None,
             )
             self.database.update_capture_status(capture.id, "imported")
+            dialog.remove_selected()
             self.config.current_book_id = excerpt.book_id
             self.config_store.save(self.config)
-            self.current_excerpt = excerpt
-            self.refresh_books()
-            self._select_excerpt(excerpt.id)
+            self.refresh_books(focus=excerpt)
         except Exception as exc:
-            QMessageBox.warning(self, "剪藏导入失败", str(exc))
+            QMessageBox.warning(dialog, "剪藏导入失败", str(exc))
 
     def export_multiple_formats(self) -> None:
         books = self.database.list_books(include_archived=False)
@@ -1726,9 +1838,7 @@ class MainWindow(QMainWindow):
         except (ValueError, DuplicateExcerptError) as exc:
             QMessageBox.warning(self, "导入失败", str(exc))
             return
-        self.current_excerpt = excerpt
-        self.refresh_excerpts()
-        self._select_excerpt(excerpt.id)
+        self.refresh_excerpts(focus=excerpt)
 
     def show_history(self) -> None:
         excerpt = self.current_excerpt
@@ -1757,6 +1867,8 @@ class MainWindow(QMainWindow):
         self._select_excerpt(excerpt.id)
 
     def show_trash(self) -> None:
+        if not self.save_current_excerpt():
+            return
         dialog = TrashDialog(self.notes.trash.list_entries(), self)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
@@ -1949,6 +2061,8 @@ class MainWindow(QMainWindow):
         if not isinstance(value, list):
             self._batch_ai_failed("批量 AI 返回格式不正确")
             return
+        if not self.save_current_excerpt():
+            return
         updated = 0
         for excerpt_id, result in value:
             if not isinstance(result, AiResult):
@@ -1957,11 +2071,14 @@ class MainWindow(QMainWindow):
             if not excerpt:
                 continue
             excerpt.title = result.title or excerpt.title
-            excerpt.summary = result.summary
+            excerpt.set_ai_summary(result.summary)
             excerpt.keywords = result.keywords
             excerpt.tags = list(dict.fromkeys([*excerpt.tags, *result.tags]))
             excerpt.questions = result.questions
             self.notes.update_excerpt(excerpt)
+            if self.current_excerpt and self.current_excerpt.id == excerpt.id:
+                self.current_excerpt = excerpt
+                self._load_editor(excerpt)
             updated += 1
         self.refresh_excerpts()
         self.statusBar().showMessage(f"已完成 {updated} 条 AI 总结", 5000)
@@ -1984,6 +2101,7 @@ class MainWindow(QMainWindow):
         topic = TopicService(
             Path(self.config.library_dir), self.database
         ).create(title, excerpt_ids)
+        self._refresh_backlinks()
         QDesktopServices.openUrl(QUrl.fromLocalFile(topic.path))
 
     def manage_topics(self) -> None:
@@ -2002,6 +2120,7 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(topic.path))
         elif dialog.action == "delete":
             service.delete(topic.id)
+            self._refresh_backlinks()
 
     def open_source(self) -> None:
         excerpt = self.current_excerpt
@@ -2027,9 +2146,7 @@ class MainWindow(QMainWindow):
             return
         self.config.current_book_id = excerpt.book_id
         self.config_store.save(self.config)
-        self.current_excerpt = excerpt
-        self.refresh_books()
-        self._select_excerpt(excerpt_id)
+        self.refresh_books(focus=excerpt)
 
     def _open_backlink_topic(self, item: QListWidgetItem) -> None:
         path = str(item.data(Qt.ItemDataRole.UserRole))
@@ -2154,6 +2271,8 @@ class MainWindow(QMainWindow):
         )
 
     def restore_backup(self) -> None:
+        if not self.save_current_excerpt():
+            return
         service = BackupService(self.notes, self.database)
         filename, _filter = QFileDialog.getOpenFileName(
             self,
@@ -2228,7 +2347,7 @@ class MainWindow(QMainWindow):
         )
 
     def sync_now(self, automatic: bool = False) -> None:
-        if not automatic and not self.save_current_excerpt():
+        if not self.save_current_excerpt(automatic=automatic):
             return
         try:
             service = self._make_sync_service()
@@ -2248,6 +2367,8 @@ class MainWindow(QMainWindow):
         self.statusBar().clearMessage()
         if not isinstance(value, SyncResult):
             self._sync_failed("同步返回格式不正确")
+            return
+        if not self.save_current_excerpt():
             return
         selected_id = self.current_excerpt.id if self.current_excerpt else ""
         self.notes.rebuild_index()
@@ -2409,17 +2530,38 @@ class MainWindow(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def on_mac_activation(self, state: Qt.ApplicationState) -> None:
+        if (state == Qt.ApplicationState.ApplicationActive and not self.isVisible()
+                and not self.capture_overlay and not self._force_close
+                and not QApplication.activeModalWidget()):
+            self.show_and_activate()
+
     def quit_application(self) -> None:
+        if not self.save_current_excerpt():
+            self.show_and_activate()
+            return
+        self.stop_services()
+        QApplication.quit()
+
+    def stop_services(self) -> None:
+        if self._force_close:
+            return
+        self.save_current_excerpt(automatic=True)
         self._force_close = True
+        self.autosave_timer.stop()
         self.hotkey_service.stop()
         self.web_capture.stop()
         self.tray.hide()
-        QApplication.quit()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._force_close:
             event.accept()
             return
         event.ignore()
+        if not self.save_current_excerpt():
+            return
         self.hide()
-        self.notify("读书笔记", "程序仍在后台监听剪贴板")
+        if sys.platform == "darwin":
+            self.notify("读书笔记", "程序仍在后台运行，可从菜单栏重新打开")
+        else:
+            self.notify("读书笔记", "程序仍在后台监听剪贴板")

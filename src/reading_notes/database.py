@@ -79,6 +79,7 @@ class Database:
                 source_page INTEGER NOT NULL DEFAULT 0,
                 source_chapter TEXT NOT NULL DEFAULT '',
                 summary TEXT NOT NULL DEFAULT '',
+                ai_summary_hash TEXT NOT NULL DEFAULT '',
                 thoughts TEXT NOT NULL DEFAULT '',
                 questions_json TEXT NOT NULL DEFAULT '[]',
                 keywords_json TEXT NOT NULL DEFAULT '[]',
@@ -236,6 +237,10 @@ class Database:
         if "source_chapter" not in excerpt_columns:
             self.connection.execute(
                 "ALTER TABLE excerpts ADD COLUMN source_chapter TEXT NOT NULL DEFAULT ''"
+            )
+        if "ai_summary_hash" not in excerpt_columns:
+            self.connection.execute(
+                "ALTER TABLE excerpts ADD COLUMN ai_summary_hash TEXT NOT NULL DEFAULT ''"
             )
         if added_sort_order:
             book_ids = self.connection.execute("SELECT id FROM books").fetchall()
@@ -406,10 +411,10 @@ class Database:
                 INSERT INTO excerpts (
                     id, book_id, content, created_at, updated_at, title, sort_order, source_type,
                     source_app, source_window, source_path, source_page, source_chapter,
-                    summary, thoughts, questions_json,
+                    summary, ai_summary_hash, thoughts, questions_json,
                     keywords_json, tags_json, markdown_path, image_path,
                     figure_path, content_hash, raw_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 self._excerpt_values(excerpt),
             )
@@ -424,6 +429,12 @@ class Database:
         if backup_card:
             self.upsert_review_card(backup_card)
 
+    def has_duplicate_content(self, excerpt: Excerpt) -> bool:
+        return self.connection.execute(
+            "SELECT 1 FROM excerpts WHERE book_id=? AND content_hash=? AND id<>?",
+            (excerpt.book_id, excerpt.content_hash, excerpt.id),
+        ).fetchone() is not None
+
     def update_excerpt(self, excerpt: Excerpt) -> None:
         try:
             self.connection.execute(
@@ -431,7 +442,7 @@ class Database:
                 UPDATE excerpts SET
                     book_id=?, content=?, created_at=?, updated_at=?, title=?, sort_order=?, source_type=?,
                     source_app=?, source_window=?, source_path=?, source_page=?, source_chapter=?,
-                    summary=?, thoughts=?, questions_json=?,
+                    summary=?, ai_summary_hash=?, thoughts=?, questions_json=?,
                     keywords_json=?, tags_json=?, markdown_path=?, image_path=?,
                     figure_path=?, content_hash=?, raw_hash=?
                 WHERE id=?
@@ -1044,6 +1055,7 @@ class Database:
             excerpt.source_page,
             excerpt.source_chapter,
             excerpt.summary,
+            excerpt.ai_summary_hash,
             excerpt.thoughts,
             json.dumps(excerpt.questions, ensure_ascii=False),
             json.dumps(excerpt.keywords, ensure_ascii=False),
@@ -1088,6 +1100,7 @@ class Database:
             source_page=int(row["source_page"]),
             source_chapter=row["source_chapter"],
             summary=row["summary"],
+            ai_summary_hash=row["ai_summary_hash"],
             thoughts=row["thoughts"],
             questions=json.loads(row["questions_json"]),
             keywords=json.loads(row["keywords_json"]),
