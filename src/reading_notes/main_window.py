@@ -11,8 +11,30 @@ from datetime import datetime
 from pathlib import Path
 
 import qtawesome as qta
-from PySide6.QtCore import QRect, QSignalBlocker, QSize, Qt, QThreadPool, QTimer, QUrl
-from PySide6.QtGui import QAction, QCloseEvent, QDesktopServices, QIcon, QImage, QPixmap
+from PySide6.QtCore import (
+    QRect,
+    QSignalBlocker,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QCloseEvent,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QImage,
+    QPixmap,
+    QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
+    QTextImageFormat,
+    QTextListFormat,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
@@ -96,13 +118,28 @@ from reading_notes.sync_service import (
 from reading_notes.task_dialogs import TaskManagerDialog
 from reading_notes.task_service import TaskService
 from reading_notes.topic_service import TopicService
-from reading_notes.text_utils import content_hash, parse_csv
+from reading_notes.text_utils import content_hash, parse_csv, safe_filename
 from reading_notes.window_source import WindowSource
 from reading_notes.workers import FunctionWorker, ProgressWorker
 from reading_notes.web_capture_service import WebCaptureService
 
 
 LOGGER = logging.getLogger(__name__)
+
+
+class ExcerptTextEdit(QTextEdit):
+    """Rich text editor that turns pasted clipboard images into note images."""
+
+    image_paste_requested = Signal()
+
+    def canInsertFromMimeData(self, source) -> bool:  # type: ignore[no-untyped-def]
+        return bool(source.hasImage()) or super().canInsertFromMimeData(source)
+
+    def insertFromMimeData(self, source) -> None:  # type: ignore[no-untyped-def]
+        if source.hasImage():
+            self.image_paste_requested.emit()
+            return
+        super().insertFromMimeData(source)
 
 
 class MainWindow(QMainWindow):
@@ -119,6 +156,9 @@ class MainWindow(QMainWindow):
         self.database = database
         self.notes = notes
         self.current_excerpt: Excerpt | None = None
+        self._content_source_markdown = ""
+        self._content_baseline_html = ""
+        self._content_fullscreen_dialog: QDialog | None = None
         self._saved_editor_values: dict[str, str | list[str]] = {}
         self.capture_overlay: CaptureOverlay | None = None
         self.thread_pool = QThreadPool.globalInstance()
@@ -417,7 +457,10 @@ class MainWindow(QMainWindow):
         search_row.addWidget(self.search_edit, 1)
         search_row.addWidget(self.semantic_search_check)
         self.excerpt_list = QListWidget()
-        self.excerpt_list.setMinimumWidth(270)
+        # Keep the excerpt list compact so the editor has more room for the
+        # content fields. The splitter still allows the user to widen it when
+        # needed.
+        self.excerpt_list.setMinimumWidth(220)
         self.excerpt_list.setTextElideMode(Qt.TextElideMode.ElideRight)
         self.excerpt_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.excerpt_list.setSelectionMode(
@@ -453,8 +496,84 @@ class MainWindow(QMainWindow):
 
         self.title_edit = QLineEdit()
         self.title_edit.setPlaceholderText("摘录标题")
-        self.content_edit = QTextEdit()
+        self.content_edit = ExcerptTextEdit()
         self.content_edit.setPlaceholderText("摘录内容")
+        self.content_edit.setAcceptRichText(True)
+        self.content_edit.setMinimumHeight(200)
+        self.content_edit.image_paste_requested.connect(self._paste_content_image)
+        self.bold_content_button = QPushButton(
+            self._icon("fa5s.bold", "#344054"), "加粗"
+        )
+        self.bold_content_button.setToolTip("切换选中文本的加粗效果")
+        self.bold_content_button.clicked.connect(self._toggle_bold)
+        self.italic_content_button = QPushButton(
+            self._icon("fa5s.italic", "#344054"), "斜体"
+        )
+        self.italic_content_button.setToolTip("切换选中文本的斜体效果")
+        self.italic_content_button.clicked.connect(self._toggle_italic)
+        self.underline_content_button = QPushButton(
+            self._icon("fa5s.underline", "#344054"), "下划线"
+        )
+        self.underline_content_button.setToolTip("切换选中文本的下划线效果")
+        self.underline_content_button.clicked.connect(self._toggle_underline)
+        self.strike_content_button = QPushButton(
+            self._icon("fa5s.strikethrough", "#344054"), "删除线"
+        )
+        self.strike_content_button.setToolTip("切换选中文本的删除线效果")
+        self.strike_content_button.clicked.connect(self._toggle_strike)
+        self.bullet_content_button = QPushButton(
+            self._icon("fa5s.list-ul", "#344054"), "项目符号"
+        )
+        self.bullet_content_button.setToolTip("创建项目符号列表")
+        self.bullet_content_button.clicked.connect(self._insert_bullet_list)
+        self.number_content_button = QPushButton(
+            self._icon("fa5s.list-ol", "#344054"), "编号列表"
+        )
+        self.number_content_button.setToolTip("创建编号列表")
+        self.number_content_button.clicked.connect(self._insert_numbered_list)
+        self.link_content_button = QPushButton(
+            self._icon("fa5s.link", "#344054"), "插入链接"
+        )
+        self.link_content_button.setToolTip("为选中文本添加链接")
+        self.link_content_button.clicked.connect(self._insert_content_link)
+        self.image_content_button = QPushButton(
+            self._icon("fa5s.image", "#344054"), "插入图片"
+        )
+        self.image_content_button.setToolTip("从文件选择图片并插入摘录")
+        self.image_content_button.clicked.connect(self._insert_content_image)
+        self.paste_image_content_button = QPushButton(
+            self._icon("fa5s.paste", "#344054"), "粘贴图片"
+        )
+        self.paste_image_content_button.setToolTip("把剪贴板图片复制到当前书籍并插入摘录")
+        self.paste_image_content_button.clicked.connect(self._paste_content_image)
+        self.fullscreen_content_button = QPushButton(
+            self._icon("fa5s.expand", "#344054"), "全屏"
+        )
+        self.fullscreen_content_button.setToolTip("全屏编辑当前摘录")
+        self.fullscreen_content_button.clicked.connect(self._toggle_content_fullscreen)
+        content_tools = QHBoxLayout()
+        content_tools.setContentsMargins(0, 0, 0, 2)
+        content_tools.setSpacing(4)
+        content_tools.addWidget(self.bold_content_button)
+        content_tools.addWidget(self.italic_content_button)
+        content_tools.addWidget(self.underline_content_button)
+        content_tools.addWidget(self.strike_content_button)
+        content_tools.addWidget(self.bullet_content_button)
+        content_tools.addWidget(self.number_content_button)
+        content_tools.addWidget(self.link_content_button)
+        content_tools.addWidget(self.image_content_button)
+        content_tools.addWidget(self.paste_image_content_button)
+        content_tools.addWidget(self.fullscreen_content_button)
+        content_tools.addStretch(1)
+        self.content_tools_widget = QWidget()
+        self.content_tools_widget.setLayout(content_tools)
+        content_editor = QWidget()
+        content_editor_layout = QVBoxLayout(content_editor)
+        self.content_editor_layout = content_editor_layout
+        content_editor_layout.setContentsMargins(0, 0, 0, 0)
+        content_editor_layout.setSpacing(2)
+        content_editor_layout.addWidget(self.content_tools_widget)
+        content_editor_layout.addWidget(self.content_edit)
         self.summary_label = QLabel("AI 一句话总结")
         self.summary_edit = QTextEdit()
         self.summary_edit.setFixedHeight(72)
@@ -463,8 +582,9 @@ class MainWindow(QMainWindow):
         self.keywords_edit = QLineEdit()
         self.tags_edit = TagSelector()
         self.questions_edit = QTextEdit()
-        self.questions_edit.setFixedHeight(86)
+        self.questions_edit.setFixedHeight(108)
         self.thoughts_edit = QTextEdit()
+        self.thoughts_edit.setFixedHeight(140)
         self.thoughts_edit.setPlaceholderText("我的思考")
         self.source_label = QLabel()
         self.source_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -474,10 +594,10 @@ class MainWindow(QMainWindow):
         self.source_button.clicked.connect(self.open_source)
         self.source_button.setVisible(False)
         self.related_list = QListWidget()
-        self.related_list.setFixedHeight(92)
+        self.related_list.setFixedHeight(48)
         self.related_list.itemDoubleClicked.connect(self._open_related_excerpt)
         self.backlink_list = QListWidget()
-        self.backlink_list.setFixedHeight(72)
+        self.backlink_list.setFixedHeight(48)
         self.backlink_list.setToolTip("这里列出引用当前摘录的专题笔记。双击标题打开专题。")
         self.backlink_list.itemDoubleClicked.connect(self._open_backlink_topic)
         self.media_preview = ClickableImageLabel()
@@ -506,7 +626,7 @@ class MainWindow(QMainWindow):
         editor_form = QFormLayout()
         editor_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         editor_form.addRow("标题", self.title_edit)
-        editor_form.addRow("摘录", self.content_edit)
+        editor_form.addRow("摘录", content_editor)
         editor_form.addRow(self.summary_label, self.summary_edit)
         editor_form.addRow("关键词", self.keywords_edit)
         editor_form.addRow("标签", self.tags_edit)
@@ -534,7 +654,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(books_panel)
         splitter.addWidget(excerpts_panel)
         splitter.addWidget(editor_panel)
-        splitter.setSizes([210, 330, 780])
+        splitter.setSizes([210, 260, 850])
         splitter.setStretchFactor(2, 1)
 
         container = QWidget()
@@ -846,7 +966,7 @@ class MainWindow(QMainWindow):
     def _load_editor(self, excerpt: Excerpt) -> None:
         self._set_editor_enabled(True)
         self.title_edit.setText(excerpt.title)
-        self.content_edit.setPlainText(excerpt.content)
+        self._set_content_editor(excerpt)
         self.summary_edit.setPlainText(excerpt.summary)
         self.keywords_edit.setText(", ".join(excerpt.keywords))
         self.tags_edit.set_available_tags(self.database.list_tags())
@@ -895,6 +1015,200 @@ class MainWindow(QMainWindow):
             self.preview_image_path = ""
             self.media_preview.setVisible(False)
 
+    def _set_content_editor(self, excerpt: Excerpt) -> None:
+        document = self.content_edit.document()
+        document.setBaseUrl(QUrl.fromLocalFile(str(Path(excerpt.markdown_path).parent) + os.sep))
+        if self._looks_like_markdown(excerpt.content):
+            self.content_edit.setMarkdown(excerpt.content)
+        else:
+            self.content_edit.setPlainText(excerpt.content)
+        self._content_source_markdown = excerpt.content
+        self._content_baseline_html = document.toHtml()
+
+    @staticmethod
+    def _looks_like_markdown(content: str) -> bool:
+        return any(
+            marker in content
+            for marker in ("![", "**", "__", "~~", "```", "](", "  \n")
+        )
+
+    def _toggle_char_format(self, attribute: str) -> None:
+        cursor = self.content_edit.textCursor()
+        fmt = self.content_edit.currentCharFormat()
+        if attribute == "bold":
+            enabled = fmt.fontWeight() < QFont.Weight.Bold
+            fmt.setFontWeight(QFont.Weight.Bold if enabled else QFont.Weight.Normal)
+        elif attribute == "italic":
+            fmt.setFontItalic(not fmt.fontItalic())
+        elif attribute == "underline":
+            fmt.setFontUnderline(not fmt.fontUnderline())
+        elif attribute == "strike":
+            fmt.setFontStrikeOut(not fmt.fontStrikeOut())
+        cursor.mergeCharFormat(fmt)
+        self.content_edit.setCurrentCharFormat(fmt)
+        self.content_edit.setFocus()
+
+    def _toggle_bold(self) -> None:
+        self._toggle_char_format("bold")
+
+    def _toggle_italic(self) -> None:
+        self._toggle_char_format("italic")
+
+    def _toggle_underline(self) -> None:
+        self._toggle_char_format("underline")
+
+    def _toggle_strike(self) -> None:
+        self._toggle_char_format("strike")
+
+    def _insert_list(self, style: QTextListFormat.Style) -> None:
+        cursor = self.content_edit.textCursor()
+        list_format = QTextListFormat()
+        list_format.setStyle(style)
+        cursor.createList(list_format)
+        self.content_edit.setFocus()
+
+    def _insert_bullet_list(self) -> None:
+        self._insert_list(QTextListFormat.Style.ListDisc)
+
+    def _insert_numbered_list(self) -> None:
+        self._insert_list(QTextListFormat.Style.ListDecimal)
+
+    def _insert_content_link(self) -> None:
+        cursor = self.content_edit.textCursor()
+        selected = cursor.selectedText()
+        text, accepted = QInputDialog.getText(self, "插入链接", "链接地址")
+        if not accepted or not text.strip():
+            return
+        url = text.strip()
+        if not selected:
+            selected, accepted = QInputDialog.getText(self, "插入链接", "链接文字")
+            if not accepted or not selected:
+                return
+            cursor.insertText(selected)
+            cursor.movePosition(
+                QTextCursor.MoveOperation.Left,
+                QTextCursor.MoveMode.KeepAnchor,
+                len(selected),
+            )
+        fmt = QTextCharFormat()
+        fmt.setAnchor(True)
+        fmt.setAnchorHref(url)
+        fmt.setFontUnderline(True)
+        cursor.mergeCharFormat(fmt)
+        self.content_edit.setFocus()
+
+    def _insert_content_image(self) -> None:
+        if not self.current_excerpt:
+            self.notify("插入图片", "请先选择一条摘录")
+            return
+        filename, _filter = QFileDialog.getOpenFileName(
+            self,
+            "选择要插入的图片",
+            str(Path.home()),
+            "图片 (*.png *.jpg *.jpeg *.gif *.webp *.bmp);;所有文件 (*)",
+        )
+        if not filename:
+            return
+        source = Path(filename)
+        book = self.database.get_book(self.current_excerpt.book_id)
+        if not book:
+            self.notify("插入图片", "找不到当前书籍")
+            return
+        try:
+            image = QImage(str(source))
+            if image.isNull():
+                raise OSError("无法读取图片")
+            self._insert_content_image_data(image, source.stem, source.suffix)
+        except OSError as exc:
+            LOGGER.exception("插入图片失败")
+            QMessageBox.warning(self, "插入图片失败", str(exc))
+
+    def _paste_content_image(self) -> None:
+        image = QApplication.clipboard().image()
+        if image.isNull():
+            self.notify("粘贴图片", "剪贴板中没有图片")
+            return
+        try:
+            self._insert_content_image_data(image, "clipboard", ".png")
+        except OSError as exc:
+            LOGGER.exception("粘贴图片失败")
+            QMessageBox.warning(self, "粘贴图片失败", str(exc))
+
+    def _insert_content_image_data(
+        self, image: QImage, stem: str, suffix: str
+    ) -> None:
+        if not self.current_excerpt:
+            self.notify("插入图片", "请先选择一条摘录")
+            return
+        book = self.database.get_book(self.current_excerpt.book_id)
+        if not book:
+            raise OSError("找不到当前书籍")
+        assets_dir = Path(book.directory) / "assets"
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        normalized_suffix = suffix.lower() if suffix else ".png"
+        if normalized_suffix not in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}:
+            normalized_suffix = ".png"
+        target = assets_dir / (
+            f"{uuid.uuid4().hex[:12]}-{safe_filename(stem)}{normalized_suffix}"
+        )
+        if not image.save(str(target)):
+            raise OSError("无法保存图片到当前书籍")
+        relative = Path(
+            os.path.relpath(target, Path(self.current_excerpt.markdown_path).parent)
+        ).as_posix()
+        document = self.content_edit.document()
+        document.addResource(QTextDocument.ResourceType.ImageResource, QUrl(relative), image)
+        document.addResource(
+            QTextDocument.ResourceType.ImageResource,
+            QUrl.fromLocalFile(str(target)),
+            image,
+        )
+        image_format = QTextImageFormat()
+        image_format.setName(relative)
+        max_width, max_height = 640, 420
+        width, height = image.width(), image.height()
+        scale = min(max_width / max(width, 1), max_height / max(height, 1), 1.0)
+        if scale < 1:
+            image_format.setWidth(round(width * scale))
+            image_format.setHeight(round(height * scale))
+        self.content_edit.textCursor().insertImage(image_format)
+        self.content_edit.setFocus()
+
+    def _toggle_content_fullscreen(self) -> None:
+        if self._content_fullscreen_dialog is not None:
+            self._content_fullscreen_dialog.accept()
+            return
+        if not self.current_excerpt:
+            self.notify("全屏编辑", "请先选择一条摘录")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("全屏编辑摘录")
+        dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dialog_layout = QVBoxLayout(dialog)
+        dialog_layout.setContentsMargins(12, 10, 12, 12)
+        dialog_layout.setSpacing(6)
+        dialog_layout.addWidget(self.content_tools_widget)
+        dialog_layout.addWidget(self.content_edit, 1)
+        self._content_fullscreen_dialog = dialog
+        self.fullscreen_content_button.setText("退出全屏")
+        self.fullscreen_content_button.setIcon(
+            self._icon("fa5s.compress", "#344054")
+        )
+        dialog.showFullScreen()
+        dialog.exec()
+
+        dialog_layout.removeWidget(self.content_tools_widget)
+        dialog_layout.removeWidget(self.content_edit)
+        self.content_editor_layout.addWidget(self.content_tools_widget)
+        self.content_editor_layout.addWidget(self.content_edit)
+        self.fullscreen_content_button.setText("全屏")
+        self.fullscreen_content_button.setIcon(self._icon("fa5s.expand", "#344054"))
+        self._content_fullscreen_dialog = None
+        self.content_edit.show()
+        self.content_tools_widget.show()
+        self.content_edit.setFocus()
+
     def _update_summary_label(self) -> None:
         text = self.summary_edit.toPlainText().strip()
         saved_hash = self.current_excerpt.ai_summary_hash if self.current_excerpt else ""
@@ -925,6 +1239,8 @@ class MainWindow(QMainWindow):
         self.source_button.setVisible(False)
         self.related_list.clear()
         self.backlink_list.clear()
+        self._content_source_markdown = ""
+        self._content_baseline_html = ""
         self.media_preview.clear()
         self.preview_image_path = ""
         self.media_preview.setVisible(False)
@@ -941,6 +1257,16 @@ class MainWindow(QMainWindow):
             self.tags_edit,
             self.questions_edit,
             self.thoughts_edit,
+            self.bold_content_button,
+            self.italic_content_button,
+            self.underline_content_button,
+            self.strike_content_button,
+            self.bullet_content_button,
+            self.number_content_button,
+            self.link_content_button,
+            self.image_content_button,
+            self.paste_image_content_button,
+            self.fullscreen_content_button,
             self.markdown_button,
             self.save_button,
         ):
@@ -949,7 +1275,7 @@ class MainWindow(QMainWindow):
     def _editor_values(self) -> dict[str, str | list[str]]:
         return {
             "title": self.title_edit.text().strip(),
-            "content": self.content_edit.toPlainText(),
+            "content": self._content_editor_value(),
             "summary": self.summary_edit.toPlainText().strip(),
             "keywords": parse_csv(self.keywords_edit.text()),
             "tags": parse_csv(self.tags_edit.text()),
@@ -960,6 +1286,40 @@ class MainWindow(QMainWindow):
             ],
             "thoughts": self.thoughts_edit.toPlainText().strip(),
         }
+
+    def _content_editor_value(self) -> str:
+        document = self.content_edit.document()
+        current_html = document.toHtml()
+        if self._content_baseline_html and current_html == self._content_baseline_html:
+            return self._content_source_markdown
+        plain = self.content_edit.toPlainText()
+        if not self._document_has_rich_content():
+            return plain
+        return document.toMarkdown().strip()
+
+    def _document_has_rich_content(self) -> bool:
+        document = self.content_edit.document()
+        block = document.begin()
+        while block.isValid():
+            if block.textList() is not None:
+                return True
+            iterator = block.begin()
+            while not iterator.atEnd():
+                fragment = iterator.fragment()
+                if fragment.isValid():
+                    fmt = fragment.charFormat()
+                    if (
+                        fmt.isImageFormat()
+                        or fmt.fontWeight() >= QFont.Weight.Bold
+                        or fmt.fontItalic()
+                        or fmt.fontUnderline()
+                        or fmt.fontStrikeOut()
+                        or fmt.isAnchor()
+                    ):
+                        return True
+                iterator += 1
+            block = block.next()
+        return False
 
     def save_current_excerpt(self, *, automatic: bool = False, manual: bool = False) -> bool:
         if not self.current_excerpt:
@@ -987,6 +1347,8 @@ class MainWindow(QMainWindow):
             return False
         self.current_excerpt = excerpt
         self._saved_editor_values = values
+        self._content_source_markdown = str(values["content"])
+        self._content_baseline_html = self.content_edit.document().toHtml()
         # 不重建列表或编辑区，保留输入光标、多选和滚动位置。
         for row in range(self.excerpt_list.count()):
             item = self.excerpt_list.item(row)
